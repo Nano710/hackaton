@@ -34,7 +34,7 @@ from minio import Minio
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from psycopg_pool import AsyncConnectionPool
 
-from . import hklib, ingest
+from . import hklib, ingest, replication, storage
 
 log = logging.getLogger("hk2026")
 
@@ -247,6 +247,28 @@ def publish_pow_window(checker: ingest.Checker) -> None:
     metrics.pow_difficulty.set(checker.window.required_bits(now))
 
 
+async def replication_watch(app: FastAPI) -> None:
+    """Toutes les secondes : copies en attente et retard par nœud (tableau de bord F)."""
+    while True:
+        replicator: replication.Replicator = app.state.replicator
+        for node in NODES:
+            metrics.replication_pending.labels(node=node).set(replicator.pending(node))
+            metrics.replication_lag.labels(node=node).set(replicator.lag(node))
+        await asyncio.sleep(1)
+
+
+async def replication_recover(app: FastAPI) -> None:
+    """Au démarrage : remet en file les copies manquantes (la base peut mettre un peu à répondre)."""
+    for _ in range(60):
+        try:
+            count = await app.state.replicator.recover()
+            if count:
+                log.warning("réplication : %d lot(s) à rattraper", count)
+            return
+        except Exception:  # noqa: BLE001
+            await asyncio.sleep(2)
+
+
 async def pow_window_watch(app: FastAPI) -> None:
     """Fait redescendre la fenêtre (et la difficulté à 6) même quand plus aucun lot n'arrive."""
     last_prune = time.monotonic()
@@ -271,12 +293,23 @@ async def lifespan(app: FastAPI):
     _init_label_sets()
     app.state.checker = ingest.Checker(settings.generator_key_fingerprint)
     app.state.rejection_log = RejectionLog(app.state.db)
+    # Partie 3 : stockage tout-ou-rien (storage.py) et copies N1/N2/N3 (replication.py).
+    app.state.objects = replication.ObjectStore(settings.minio_user, settings.minio_password)
+    app.state.store = storage.BatchStore(
+        storage.PgDatabase(app.state.db), app.state.objects, storage.KeyRing(settings.master_key),
+        settings.hmac_key, settings.generator_key_fingerprint)
+    app.state.replicator = replication.Replicator(
+        app.state.objects, app.state.db,
+        on_write=lambda node, ok: metrics.replication_writes.labels(node=node, result="ok" if ok else "failed").inc())
+    app.state.replicator.start()
     watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app)),
-                asyncio.create_task(app.state.rejection_log.run()), asyncio.create_task(pow_window_watch(app))]
-    # À vous : démarrer ici vos tâches de fond (vérificateur d'intégrité, réplication...).
+                asyncio.create_task(app.state.rejection_log.run()), asyncio.create_task(pow_window_watch(app)),
+                asyncio.create_task(replication_watch(app)), asyncio.create_task(replication_recover(app))]
+    # À vous : démarrer ici vos autres tâches de fond (vérificateur d'intégrité...).
     yield
     for watcher in watchers:
         watcher.cancel()
+    await app.state.replicator.stop()
     await app.state.rejection_log.flush()  # les derniers refus ne sont pas perdus à l'arrêt
     await app.state.db.close()
 
@@ -327,19 +360,26 @@ def todo(part: str) -> JSONResponse:
 
 # --- partie 2 : POST /ingest/batch ---------------------------------------------
 
-async def store_accepted_batch(app: FastAPI, verdict: ingest.Verdict) -> None:
-    """PARTIE 3 (personne C) : point d'appel pour un lot qui a passé les 7 contrôles.
+async def store_accepted_batch(app: FastAPI, verdict: ingest.Verdict) -> storage.StoredBatch:
+    """Partie 3 : un lot qui a passé les 7 contrôles est nettoyé, chiffré, rangé et scellé.
 
-    Reçoit `verdict.envelope` (le lot reçu, intact : c'est sur lui que portent payload_hash,
-    signature et Merkle), `verdict.batch_id` (normalisé), `verdict.required_bits` (difficulté
-    exigée, à ranger dans custody.pow_difficulty). Rôle de cette fonction : nettoyer, chiffrer par sujet,
-    écrire events + custody (la contrainte UNIQUE sur batch_id est la garde durable du rejeu)
-    puis N1/N2/N3. Si cette fonction lève une exception, la route répond 503, annule la
-    réservation du batch_id et le client peut renvoyer le lot : ne rien laisser à moitié écrit.
-
-    Tant que la partie 3 n'est pas codée, le lot est accepté sans être stocké.
+    1. storage.BatchStore.store : clés des sujets + archive N1 + events + custody, en une seule
+       transaction (tout ou rien). Exception -> la route répond 503 et rien n'est resté écrit.
+       storage.AlreadyStored -> rejeu détecté par la base (contrainte UNIQUE) -> 409.
+    2. Une fois la transaction validée : copies N2, N3 et manifestes, en arrière-plan
+       (replication.Replicator), avec nouvelles tentatives si un nœud est en panne.
     """
-    return None
+    stored = await app.state.store.store(verdict.envelope, verdict.batch_id, verdict.required_bits)
+    for kind, count in stored.redactions.items():
+        metrics.secret_redactions.labels(kind=kind).inc(count)
+    n1_ok = stored.n1_version_id is not None
+    metrics.replication_writes.labels(node="n1", result="ok" if n1_ok else "failed").inc()
+    pending = {"n1": {"manifest"} if n1_ok else {"object", "manifest"},
+               "n2": {"object", "manifest"}, "n3": {"object", "manifest"}}
+    app.state.replicator.submit(replication.Job(
+        stored.batch_id, stored.object_key, storage.manifest_key(stored.batch_id), stored.object_sha256,
+        stored.archive, stored.manifest, pending))
+    return stored
 
 
 async def batch_in_custody(app: FastAPI, batch_id: str) -> bool:
@@ -383,21 +423,27 @@ async def ingest_batch(request: Request):
     if verdict.pow_valid is not None:
         metrics.pow_validations.labels(result="accepted" if verdict.pow_valid else "rejected").inc()
 
-    if not verdict.accepted:
+    def reject(v: ingest.Verdict) -> JSONResponse:
         # Aucune écriture dans events, custody ni MinIO : une seule ligne de preuve minimale.
         ip = request.client.host if request.client else ""
-        sender = hklib.pseudonym(settings.hmac_key, f"{verdict.source_module}|{ip}")
-        app_.state.rejection_log.add(verdict.batch_id, sender, verdict.cause, verdict.http_code)
+        sender = hklib.pseudonym(settings.hmac_key, f"{v.source_module}|{ip}")
+        app_.state.rejection_log.add(v.batch_id, sender, v.cause, v.http_code)
         metrics.batches.labels(result="rejected").inc()
-        metrics.rejections.labels(cause=verdict.cause).inc()
-        return JSONResponse({"status": "rejected", "cause": verdict.cause, "detail": verdict.detail},
-                            status_code=verdict.http_code)
+        metrics.rejections.labels(cause=v.cause).inc()
+        return JSONResponse({"status": "rejected", "cause": v.cause, "detail": v.detail}, status_code=v.http_code)
+
+    if not verdict.accepted:
+        return reject(verdict)
 
     try:
         await store_accepted_batch(app_, verdict)
+    except storage.AlreadyStored:
+        # Rejeu vu par la base seulement (ex. API redémarrée) : même réponse qu'au contrôle 7.
+        verdict.accepted, verdict.http_code, verdict.cause, verdict.detail = False, 409, "replay", "lot déjà reçu"
+        return reject(verdict)
     except Exception as exc:  # noqa: BLE001
         checker.replay_guard.release(verdict.batch_id)
-        log.error("ingestion : stockage du lot impossible (%s)", type(exc).__name__)
+        log.error("ingestion : stockage du lot %s impossible (%s)", verdict.batch_id, type(exc).__name__)
         return JSONResponse({"status": "error", "detail": "stockage indisponible, renvoyez le lot"}, status_code=503)
 
     metrics.logs_accepted.inc(verdict.event_count)
@@ -408,8 +454,16 @@ async def ingest_batch(request: Request):
 
 
 @app.get("/storage/status")
-async def storage_status():
-    return todo("partie 3")
+async def storage_status(request: Request):
+    """Partie 3 : état réel de N1, N2, N3 (KIT/contracts/storage-status.schema.json)."""
+    app_ = request.app
+    try:
+        body = await replication.storage_status(app_.state.objects, app_.state.db, app_.state.replicator,
+                                                app_.state.settings.worm_retention_days)
+    except Exception as exc:  # noqa: BLE001 - base injoignable
+        log.warning("storage/status : %s", type(exc).__name__)
+        return JSONResponse({"detail": "état indisponible"}, status_code=503)
+    return JSONResponse(body)
 
 
 @app.get("/integrity/status")
