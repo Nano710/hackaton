@@ -1,0 +1,155 @@
+{
+  "uid": "hk2026-radar-attaques",
+  "title": "HK 2026 — Radar des attaques",
+  "description": "Partie 2 : ce que la porte d'entrée (POST /ingest/batch) laisse passer et ce qu'elle arrête.",
+  "tags": ["hk2026", "partie-2"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "timezone": "browser",
+  "panels": [
+    {
+      "type": "row", "id": 1, "title": "En un coup d'œil", "collapsed": false,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "panels": []
+    },
+    {
+      "type": "stat", "id": 2, "title": "Taux d'acceptation des lots (période)",
+      "description": "Lots acceptés / lots traités sur la période affichée. Vide tant qu'aucun lot n'est arrivé.",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{
+        "refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+        "expr": "sum(increase(hk_batches_total{result=\"accepted\"}[$__range])) / sum(increase(hk_batches_total[$__range]))"
+      }],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 1, "min": 0, "max": 1,
+        "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "orange", "value": 0.5}, {"color": "green", "value": 0.9}]}},
+        "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "none"}
+    },
+    {
+      "type": "stat", "id": 3, "title": "Difficulté PoW exigée (bits)",
+      "description": "6 bits en temps normal, 8 bits au-delà de 20 000 événements/s (fenêtre glissante de 1 s).",
+      "gridPos": {"h": 6, "w": 4, "x": 6, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "hk_pow_difficulty"}],
+      "fieldConfig": {"defaults": {"unit": "none",
+        "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 8}]},
+        "mappings": [{"type": "value", "options": {"6": {"text": "6 — normal"}, "8": {"text": "8 — sous attaque"}}}]},
+        "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "none"}
+    },
+    {
+      "type": "stat", "id": 4, "title": "Temps d'ingestion p95",
+      "description": "hk_ingestion_seconds : de la réception complète du lot à l'écriture durable. Objectif p99 ≤ 50 ms.",
+      "gridPos": {"h": 6, "w": 4, "x": 10, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+        "expr": "histogram_quantile(0.95, sum by (le) (rate(hk_ingestion_seconds_bucket[1m])))"}],
+      "fieldConfig": {"defaults": {"unit": "s", "decimals": 3,
+        "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 0.03}, {"color": "red", "value": 0.05}]}},
+        "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "area"}
+    },
+    {
+      "type": "bargauge", "id": 5, "title": "Lots refusés par cause (période)",
+      "gridPos": {"h": 6, "w": 10, "x": 14, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+        "expr": "sum by (cause) (increase(hk_rejections_total[$__range]))", "legendFormat": "{{cause}}", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "min": 0,
+        "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}},
+        "overrides": []},
+      "options": {"orientation": "horizontal", "displayMode": "gradient", "showUnfilled": true,
+        "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "type": "row", "id": 6, "title": "En temps réel", "collapsed": false,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 7}, "panels": []
+    },
+    {
+      "type": "timeseries", "id": 7, "title": "Refus par cause (lots/s)",
+      "description": "structure 422 · pow 429 · hash 422 · key 403 · signature 403 · clock 422 · replay 409",
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+        "expr": "sum by (cause) (rate(hk_rejections_total[30s]))", "legendFormat": "{{cause}}"}],
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0,
+        "custom": {"drawStyle": "bars", "fillOpacity": 80, "stacking": {"mode": "normal", "group": "A"}, "lineWidth": 1}},
+        "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "type": "timeseries", "id": 8, "title": "Lots acceptés et refusés (lots/s)",
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+        "expr": "sum by (result) (rate(hk_batches_total[30s]))", "legendFormat": "{{result}}"}],
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0, "custom": {"fillOpacity": 20, "lineWidth": 2}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "accepted"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}, {"id": "displayName", "value": "acceptés"}]},
+          {"matcher": {"id": "byName", "options": "rejected"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}, {"id": "displayName", "value": "refusés"}]}
+        ]},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "type": "timeseries", "id": 9, "title": "Fenêtre PoW : événements de la dernière seconde et difficulté",
+      "description": "Au-delà de la ligne rouge (20 000 événements/s), la difficulté exigée passe à 8 bits.",
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 17},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "hk_pow_window_events", "legendFormat": "événements (fenêtre 1 s)"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "hk_pow_difficulty", "legendFormat": "difficulté (bits)"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "none", "min": 0,
+        "custom": {"lineWidth": 2, "fillOpacity": 10, "thresholdsStyle": {"mode": "line"}},
+        "thresholds": {"mode": "absolute", "steps": [{"color": "transparent", "value": null}, {"color": "red", "value": 20000}]}},
+        "overrides": [{"matcher": {"id": "byName", "options": "difficulté (bits)"}, "properties": [
+          {"id": "custom.axisPlacement", "value": "right"}, {"id": "min", "value": 0}, {"id": "max", "value": 10},
+          {"id": "custom.drawStyle", "value": "line"}, {"id": "custom.lineInterpolation", "value": "stepAfter"},
+          {"id": "custom.thresholdsStyle", "value": {"mode": "off"}}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]}]},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "type": "timeseries", "id": 10, "title": "Temps d'ingestion p50 / p95 / p99",
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 17},
+      "datasource": {"type": "prometheus", "uid": "hk-prometheus"},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "histogram_quantile(0.50, sum by (le) (rate(hk_ingestion_seconds_bucket[30s])))", "legendFormat": "p50"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(hk_ingestion_seconds_bucket[30s])))", "legendFormat": "p95"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "hk-prometheus"}, "expr": "histogram_quantile(0.99, sum by (le) (rate(hk_ingestion_seconds_bucket[30s])))", "legendFormat": "p99"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0,
+        "custom": {"lineWidth": 2, "thresholdsStyle": {"mode": "line"}},
+        "thresholds": {"mode": "absolute", "steps": [{"color": "transparent", "value": null}, {"color": "red", "value": 0.05}]}},
+        "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "type": "row", "id": 11, "title": "Qui attaque ? (lu dans la table rejections)", "collapsed": false,
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 26}, "panels": []
+    },
+    {
+      "type": "table", "id": 12, "title": "Expéditeurs les plus refusés (15 dernières minutes, pseudonymisés)",
+      "description": "sender_pseudo = HMAC-SHA256(HK_HMAC_KEY, source_module|IP) tronqué : aucune IP en clair.",
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 27},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "hk-hot"},
+      "targets": [{"refId": "A", "datasource": {"type": "grafana-postgresql-datasource", "uid": "hk-hot"},
+        "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT sender_pseudo AS expediteur, count(*) AS refus, string_agg(DISTINCT cause, ', ' ORDER BY cause) AS causes, max(at) AS dernier FROM rejections WHERE at > now() - interval '15 minutes' GROUP BY sender_pseudo ORDER BY refus DESC LIMIT 10"}],
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true}
+    },
+    {
+      "type": "table", "id": 13, "title": "Derniers refus (preuves minimales)",
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 27},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "hk-hot"},
+      "targets": [{"refId": "A", "datasource": {"type": "grafana-postgresql-datasource", "uid": "hk-hot"},
+        "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT at AS date, http_code AS code, cause, batch_id, sender_pseudo AS expediteur FROM rejections ORDER BY at DESC LIMIT 20"}],
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true}
+    }
+  ]
+}
