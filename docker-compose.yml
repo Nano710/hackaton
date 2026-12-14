@@ -7,10 +7,10 @@
 # Vous pouvez ajouter des services (workers...) ; gardez les labels hk2026.role et les limites.
 # Budget total imposé par le jury : 4 vCPU, 6 Gio de RAM (exporteurs compris).
 
-name: hk2026-nano
+name: hk2026-aman
 
 x-hk-env: &hk-env
-  HK_TEAM_SLUG: "nano"
+  HK_TEAM_SLUG: "aman"
   HK_GENERATOR_PUBLIC_KEY_B64: ${HK_GENERATOR_PUBLIC_KEY_B64:-change-me}
   HK_GENERATOR_KEY_FINGERPRINT: ${HK_GENERATOR_KEY_FINGERPRINT:-change-me}
   HK_JURY_TOKEN: ${HK_JURY_TOKEN:-change-me}
@@ -45,12 +45,13 @@ x-minio: &minio
   restart: unless-stopped
   deploy:
     resources:
-      limits: {cpus: "0.25", memory: 384M}
+      # MinIO ecrit par rafales : 0,25 vCPU le bridait dans 64 % des periodes CFS sous charge.
+      limits: {cpus: "0.35", memory: 512M}
 
 services:
   api:
     build: *python-build
-    image: hk2026-nano/api:local
+    image: hk2026-aman/api:local
     labels:
       hk2026.role: gateway
     ports:
@@ -68,14 +69,28 @@ services:
       retries: 24
     deploy:
       resources:
-        limits: {cpus: "1.5", memory: 1536M}
+        limits: {cpus: "1.20", memory: 1536M}
 
   storage-init:
     build: *python-build
-    image: hk2026-nano/api:local
+    image: hk2026-aman/api:local
     command: ["python", "-m", "app.init_storage"]
-    environment: *hk-env
-    depends_on: [warm-n1, cold-n2, cold-n3]
+    environment:
+      HK_DB_NAME: ${HK_DB_NAME:-hk2026}
+      HK_DB_USER: ${HK_DB_USER:-hk2026}
+      HK_DB_PASSWORD: ${HK_DB_PASSWORD:-change-me-db}
+      HK_GRAFANA_ADMIN_PASSWORD: ${HK_GRAFANA_ADMIN_PASSWORD:-change-me-grafana}
+      HK_MINIO_ROOT_USER: ${HK_MINIO_ROOT_USER:-hk2026admin}
+      HK_MINIO_ROOT_PASSWORD: ${HK_MINIO_ROOT_PASSWORD:-change-me-minio}
+      HK_WORM_RETENTION_DAYS: ${HK_WORM_RETENTION_DAYS:-365}
+    deploy:
+      resources:
+        limits: {cpus: "0.10", memory: 160M}
+    depends_on:
+      hot: {condition: service_healthy}
+      warm-n1: {condition: service_started}
+      cold-n2: {condition: service_started}
+      cold-n3: {condition: service_started}
     networks: [data]
     restart: "no"
 
@@ -102,7 +117,7 @@ services:
       retries: 90
     deploy:
       resources:
-        limits: {cpus: "1.0", memory: 1536M}
+        limits: {cpus: "1.05", memory: 1536M}
 
   warm-n1:
     <<: *minio
@@ -135,7 +150,7 @@ services:
     restart: unless-stopped
     deploy:
       resources:
-        limits: {cpus: "0.25", memory: 512M}
+        limits: {cpus: "0.15", memory: 512M}
 
   # --- exporteurs pour les tableaux de bord (fournis, ne pas retirer) -------------------
   cadvisor:            # CPU, mémoire, réseau, redémarrages de chaque conteneur
@@ -229,18 +244,26 @@ services:
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
       HK_DB_NAME: ${HK_DB_NAME:-hk2026}
-      HK_DB_USER: ${HK_DB_USER:-hk2026}
-      HK_DB_PASSWORD: ${HK_DB_PASSWORD:-change-me-db}
+      HK_DB_USER: aman_lecture
+    # Le compte de supervision ne dispose d'aucun droit sur les cles et les logs.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        export HK_DB_PASSWORD="$$(printf 'aman-grafana:%s' "$$GF_SECURITY_ADMIN_PASSWORD" | sha256sum | cut -d' ' -f1)"
+        exec /run.sh
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - ./monitoring/grafana/jury:/var/lib/grafana/jury:ro   # remplacé par la copie du jury à l'évaluation
-    depends_on: [prometheus, hot]
+    depends_on:
+      prometheus: {condition: service_started}
+      storage-init: {condition: service_completed_successfully}
     networks: [application, data]
     restart: unless-stopped
     deploy:
       resources:
-        limits: {cpus: "0.25", memory: 384M}
+        limits: {cpus: "0.20", memory: 512M}
 
 networks:
   application: {}

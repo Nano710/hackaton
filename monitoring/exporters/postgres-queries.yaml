@@ -61,11 +61,17 @@ hk_db_audit:
 # au plus des 2 dernières minutes, pour ne pas peser sur la base). Doit rester à 0.
 hk_db_secret_scan:
   query: |
-    SELECT count(*) FILTER (WHERE content_masked ~* '(bearer\s+[a-z0-9._~+/-]{12,}|(password|passwd|pwd|secret|api[_-]?key|sessionid)\s*[=:]\s*[^\s\[]|-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16})') AS suspects,
-           count(*) AS sampled
-    FROM (SELECT content_masked FROM events
-          WHERE received_at > now() - interval '2 minutes'
-          ORDER BY received_at DESC LIMIT 20000) AS recent
+    -- Le filtre est identique. Compter les occurrences avant de tester chaque texte distinct.
+    WITH frequences AS MATERIALIZED (
+      SELECT content_masked, count(*) AS n
+      FROM (SELECT content_masked FROM events
+            WHERE received_at > now() - interval '2 minutes'
+            ORDER BY received_at DESC LIMIT 20000) AS recent
+      GROUP BY content_masked
+    )
+    SELECT coalesce(sum(n) FILTER (WHERE content_masked ~* '(bearer\s+[a-z0-9._~+/-]{12,}|(password|passwd|pwd|secret|api[_-]?key|sessionid)\s*[=:]\s*[^\s\[]|-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16})'),0)::bigint AS suspects,
+           coalesce(sum(n),0)::bigint AS sampled
+    FROM frequences
   metrics:
     - suspects: {usage: GAUGE, description: "Lignes récentes qui ressemblent à un secret en clair (doit rester 0)"}
     - sampled: {usage: GAUGE, description: "Lignes examinées"}

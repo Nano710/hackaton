@@ -1,0 +1,15 @@
+# Surcharge de laboratoire. Les deux reseaux restent internes pendant tout le test.
+services:
+  api:
+    image: hk2026-aman/profil:local
+    build:
+      network: none
+  storage-init:
+    image: hk2026-aman/profil:local
+    build:
+      network: none
+  hot:
+    command: ["postgres", "-c", "shared_preload_libraries=timescaledb,pg_stat_statements"]
+networks:
+  application:
+    internal: true

@@ -1,0 +1,7 @@
+services:
+  api:
+    volumes:
+      - "${AMAN_PROFIL}:/srv/app:ro"
+  postgres-exporter:
+    volumes:
+      - "${AMAN_SQL}:/etc/postgres-exporter/queries.yaml:ro"

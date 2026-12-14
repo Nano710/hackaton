@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-import pytest
+from unittest import SkipTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import hklib  # noqa: E402
@@ -22,7 +22,7 @@ def _vectors() -> Path:
     for parent in Path(__file__).resolve().parents:
         for candidate in parent.glob("*/KIT/test-vectors"):
             return candidate
-    pytest.skip("KIT/test-vectors introuvable : définir HK_KIT_VECTORS")
+    raise SkipTest("KIT/test-vectors introuvable : définir HK_KIT_VECTORS")
 
 
 def load(name: str) -> dict:
